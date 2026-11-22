@@ -5,10 +5,16 @@
   "description": "Local event runtime for The ARHC artist/subscriber platform prototype.",
   "scripts": {
     "start": "node arhc-server.mjs",
+    "build:member": "node scripts/build-member-frontend.mjs",
     "check": "node scripts/arhc-health-check.mjs",
-    "check:syntax": "node --check arhc-server.mjs && node --check arhc-app.js && node --check artist-page.js"
+    "check:syntax": "node --check arhc-server.mjs && node --check arhc-app.js && node --check artist-page.js && node --check entry.js && node --check fan-account.js && node --check coin-account.js && node --check coin-operations.js && node --check member-gateway.mjs && node --check modules/split-deployment.mjs && node --check modules/member-frontend-files.mjs && node --check modules/account-security.mjs && node --check modules/postgres-accounts.mjs && node --check modules/account-routes.mjs && node --check modules/coin-rules.mjs && node --check modules/postgres-coins.mjs && node --check modules/postgres-coin-tracking.mjs && node --check modules/postgres-coin-reconciliation.mjs && node --check scripts/manage-accounts.mjs && node --check scripts/manage-coins.mjs && node --check scripts/build-member-frontend.mjs && node --check artist-live.js && node --check artist-live-layout.mjs && node --check modules/live-media.mjs && node --check modules/postgres-artist-live.mjs && node --check modules/postgres-artist-pages.mjs && node --check artist-setup.js && node --check public-artists.js && node --check modules/arhc-guide.mjs && node --check modules/postgres-arhc-guide.mjs && node --check arhc-guide.js && node --check artist-feedback.js && node --check modules/postgres-artist-event-market.mjs && node --check event-market.js",
+    "test": "node --test tests/*.test.mjs",
+    "accounts": "node scripts/manage-accounts.mjs",
+    "coins": "node scripts/manage-coins.mjs"
   },
   "dependencies": {
+    "livekit-client": "2.24.1",
+    "livekit-server-sdk": "2.20.1",
     "pg": "^8.13.1"
   }
 }

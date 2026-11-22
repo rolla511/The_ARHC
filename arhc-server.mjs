@@ -4,6 +4,16 @@ import { createReadStream, existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { createPostgresAccounts } from "./modules/postgres-accounts.mjs";
+import { createAccountRoutes, isOperatorRoute, sessionToken } from "./modules/account-routes.mjs";
+import { ACCOUNT_EVENTS, AccountError } from "./modules/account-security.mjs";
+import { createPostgresCoins, COIN_EVENTS } from "./modules/postgres-coins.mjs";
+import { getSplitDeployment, isMemberRoute } from "./modules/split-deployment.mjs";
+import { createLiveMedia } from "./modules/live-media.mjs";
+import { createArtistLive } from "./modules/postgres-artist-live.mjs";
+import { createArtistPages } from "./modules/postgres-artist-pages.mjs";
+import { createGuideHelp } from "./modules/arhc-guide.mjs";
+import { createPostgresGuide } from "./modules/postgres-arhc-guide.mjs";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 
@@ -33,7 +43,7 @@ const PAYPAL_ENV = process.env.PAYPAL_ENV || "live";
 const PAYPAL_BASE_URL = PAYPAL_ENV === "live" ? "https://api-m.paypal.com" : "https://api-m.sandbox.paypal.com";
 const PAYPAL_CLIENT_ID = process.env.PAYPAL_CLIENT_ID || "";
 const PAYPAL_CLIENT_SECRET = process.env.PAYPAL_CLIENT_SECRET || process.env.PAYAPAL_SECRET_ID || process.env.PAYPAL_SECRET_ID || "";
-const PAYPAL_WEBHOOK_ID = process.env.PAYPAL_WEBHOOK_ID || "";
+const PAYPAL_WEBHOOK_ID = process.env.PAYPAL_WEBHOOK_ID || process.env.PAYPAL_WEBHOOKS_ID || "";
 const ARTIST_PAGE_URL = process.env.ARHC_ARTIST_PAGE_URL || "https://aw-roadside.onrender.com/artist_page/index.html";
 const PAYPAL_RETURN_URL = process.env.PAYPAL_RETURN_URL || `${ARTIST_PAGE_URL}#support`;
 const PAYPAL_CANCEL_URL = process.env.PAYPAL_CANCEL_URL || `${ARTIST_PAGE_URL}#music`;
@@ -42,6 +52,40 @@ const ROBBIE_ROLLA_ACCESS_CODE = process.env.ROBBIE_ROLLA_ACCESS_CODE || process
 const DATABASE_URL = process.env.INTERNAL_DATABASE_URL || process.env.DATABASE_URL || "";
 let databasePoolPromise = null;
 let analyticsSchemaReady = false;
+const accounts = createPostgresAccounts({ getPool: databasePool });
+const coins = createPostgresCoins({ getPool: () => accounts.initialize() });
+const live = createArtistLive({ getPool: () => accounts.initialize(), media: createLiveMedia() });
+const artistPages = createArtistPages({ getPool: () => accounts.initialize() });
+const guide = createPostgresGuide({
+  getPool: () => artistPages.initialize(),
+  help: createGuideHelp({ apiKey:process.env.OPENAI_API_KEY, model:process.env.ARHC_ASSISTANT_MODEL })
+});
+
+const membershipProvider = {
+  async createOrder({ amount, currency, period, account, purpose="membership", description }) {
+    if (!paypalConfigured()) throw new AccountError(503,"CHECKOUT_UNAVAILABLE","Membership checkout is temporarily unavailable. Your account has not been charged.");
+    const origin = getSplitDeployment()?.memberOrigin || process.env.ARHC_APP_ORIGIN || process.env.ARHC_PUBLIC_ORIGIN;
+    if (!origin) throw new AccountError(503,"CHECKOUT_ORIGIN_REQUIRED","Membership checkout is being configured.");
+    const returnUrl = new URL("/fan.html",origin);
+    if (purpose === "coins") returnUrl.searchParams.set("purchase","coins");
+    const cancelUrl = new URL(returnUrl);
+    cancelUrl.searchParams.set("checkout","cancelled");
+    const order = await paypalFetch("/v2/checkout/orders",{
+      method:"POST",body:JSON.stringify({intent:"CAPTURE",purchase_units:[{
+        reference_id:randomUUID(),description:description || `ARC ${account.role} membership (${period})`,
+        amount:{currency_code:currency,value:amount.toFixed(2)}
+      }],application_context:{brand_name:"ARC",user_action:"PAY_NOW",return_url:returnUrl.href,cancel_url:cancelUrl.href}})
+    });
+    return {id:order.id,approvalUrl:getApprovalUrl(order)};
+  },
+  async captureOrder(orderId) {
+    if (!paypalConfigured()) throw new AccountError(503,"CHECKOUT_UNAVAILABLE","Membership checkout is temporarily unavailable.");
+    // Reading first makes a repeated browser return safe after a verified capture.
+    let order = await paypalFetch(`/v2/checkout/orders/${encodeURIComponent(orderId)}`);
+    if (order.status !== "COMPLETED") order = await paypalFetch(`/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`,{method:"POST"});
+    return order.purchase_units?.[0]?.payments?.captures?.[0] || {};
+  }
+};
 
 const billingPlanDefaults = {
   "artist-platform": { amount: 45, cycle: "yearly" },
@@ -820,10 +864,10 @@ function artistSessionToken(request) {
   return "";
 }
 
-function validArtistSession(state, token) {
+function validArtistSession(state, token, accountId) {
   const now = Date.now();
   return state.artistAccess.sessions.some((session) => {
-    return session.token === token && session.artistSlug === "robbie-rolla" && Date.parse(session.expiresAt) > now;
+    return session.token === token && session.accountId === accountId && session.artistSlug === "robbie-rolla" && Date.parse(session.expiresAt) > now;
   });
 }
 
@@ -1697,9 +1741,11 @@ function sendJson(response, statusCode, body) {
   response.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
-    "Access-Control-Allow-Origin": process.env.ARHC_PUBLIC_ORIGIN || "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, PayPal-Auth-Algo, PayPal-Cert-Url, PayPal-Transmission-Id, PayPal-Transmission-Sig, PayPal-Transmission-Time"
+    ...(process.env.ARHC_MEMBER_ORIGIN ? {} : {
+      "Access-Control-Allow-Origin": process.env.ARHC_PUBLIC_ORIGIN || "*",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Authorization, Content-Type, PayPal-Auth-Algo, PayPal-Cert-Url, PayPal-Transmission-Id, PayPal-Transmission-Sig, PayPal-Transmission-Time"
+    })
   });
   response.end(`${JSON.stringify(body, null, 2)}\n`);
 }
@@ -1707,20 +1753,39 @@ function sendJson(response, statusCode, body) {
 async function serveStatic(request, response) {
   const url = new URL(request.url, `http://${request.headers.host}`);
   const pathname = url.pathname === "/" ? "/index.html" : decodeURIComponent(url.pathname);
+  // Only explicit public files/directories are eligible for static serving.
+  const publicFiles = new Set(["/index.html","/entry.js","/account.css","/fan.html","/fan-account.js","/coin-account.js","/account-terms.html",
+    "/coin-operations.html","/coin-operations.js","/coin-operations.css","/coin-wallet.css",
+    "/join.html","/site.css","/artists.html","/artist-profile.html","/public-artists.js","/artist-setup.html","/artist-setup.js",
+    "/arhc-guide.html","/arhc-guide.js","/arhc-guide.css","/artist-feedback.js",
+    "/event-market.html","/event-market.js","/event-market.css",
+    "/artist-live.html","/artist-live.js","/artist-live.css","/artist-live-layout.mjs","/vendor/livekit-client.mjs",
+    "/arhc-app.js","/arhc-styles.css","/artist-page.html","/artist-page.js","/artist-page.css","/home.html","/style.css","/app.js"]);
+  const segments = pathname.split("/");
+  const publicDirectory = ["assets","artist-media","artist-audio","artist_page","artist-page-frontend"].includes(segments[1]);
+  if (segments.some(segment => segment.startsWith(".") || segment.includes("\\")) || (!publicFiles.has(pathname) && !publicDirectory) || (publicDirectory && !/\.(?:html|css|js|png|jpe?g|webp|mp3|wav|m4a|aac|flac|ogg|mp4|mov)$/i.test(pathname))) {
+    response.writeHead(404); response.end("Not found"); return;
+  }
   const filePath = path.normalize(path.join(ROOT, pathname));
 
-  if (!filePath.startsWith(ROOT)) {
+  if (!filePath.startsWith(ROOT + path.sep)) {
     response.writeHead(403);
     response.end("Forbidden");
     return;
   }
 
   try {
+    if (pathname === '/vendor/livekit-client.mjs') {
+      const body=await fs.readFile(fileURLToPath(import.meta.resolve('livekit-client')));
+      response.writeHead(200,{'Content-Type':'text/javascript; charset=utf-8','Content-Length':body.length,'X-Content-Type-Options':'nosniff'});
+      response.end(body);return;
+    }
     const extension = path.extname(filePath);
     const contentTypes = {
       ".html": "text/html; charset=utf-8",
       ".css": "text/css; charset=utf-8",
       ".js": "text/javascript; charset=utf-8",
+      ".mjs": "text/javascript; charset=utf-8",
       ".json": "application/json; charset=utf-8",
       ".png": "image/png",
       ".jpg": "image/jpeg",
@@ -1742,8 +1807,14 @@ async function serveStatic(request, response) {
     const contentType = contentTypes[extension] || "application/octet-stream";
     const staticHeaders = {
       "Content-Type": contentType,
-      "Access-Control-Allow-Origin": process.env.ARHC_PUBLIC_ORIGIN || "*",
-      "Accept-Ranges": "bytes"
+      ...(process.env.ARHC_MEMBER_ORIGIN ? {} : {"Access-Control-Allow-Origin": process.env.ARHC_PUBLIC_ORIGIN || "*"}),
+      "Accept-Ranges": "bytes",
+      ...(['/coin-operations.html','/event-market.html'].includes(pathname) ? {
+        'Cache-Control':'no-store',
+        'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        'Referrer-Policy':'same-origin',
+        'X-Content-Type-Options':'nosniff'
+      } : {})
     };
 
     const range = request.headers.range;
@@ -1791,10 +1862,44 @@ async function serveStatic(request, response) {
   }
 }
 
-function createServer() {
+const STAFF_FILES = new Set(['/coin-operations.html','/coin-operations.js','/coin-operations.css','/account.css']);
+
+function createServer({ accountService = accounts, provider = membershipProvider, coinService = coins, liveService = live,
+  artistPageService = artistPages, guideService = guide, split = getSplitDeployment() } = {}) {
+  const accountRoutes = createAccountRoutes({ accounts:accountService, membershipProvider:provider, coins:coinService,
+    live:liveService, artistPages:artistPageService, guide:guideService, split });
   return http.createServer(async (request, response) => {
   try {
     const url = new URL(request.url, `http://${request.headers.host}`);
+    if (split) {
+      const { method, headers } = request;
+      const staff = split.isOperatorHost(request) && (isOperatorRoute(url.pathname) || (method === 'GET' && STAFF_FILES.has(url.pathname)));
+      const member = isMemberRoute(method,url.pathname) && split.isGateway(request) &&
+        headers['sec-fetch-site'] !== 'cross-site' && (!headers.origin || headers.origin === split.memberOrigin) &&
+        (method !== 'POST' || headers.origin === split.memberOrigin);
+      const health = method === 'GET' && url.pathname === '/api/health';
+      const webhook = method === 'POST' && url.pathname === '/api/webhooks/paypal';
+      if (!staff && !member && !health && !webhook) {
+        response.writeHead(404, { 'Content-Type':'application/json; charset=utf-8', 'Cache-Control':'no-store' });
+        response.end(JSON.stringify({error:'Not found.'}));
+        return;
+      }
+    }
+    if (await accountRoutes(request,response,url)) return;
+
+    if (request.method === 'GET' && ['/api/public/artists','/api/public/artist-page'].includes(url.pathname)) {
+      try {
+        const data=url.pathname==='/api/public/artists'?{artists:await artistPageService.directory()}:
+          await artistPageService.page(url.searchParams.get('artist'));
+        sendJson(response,200,data);
+      } catch(error) {
+        sendJson(response,error instanceof AccountError?error.status:503,{
+          code:error instanceof AccountError?error.code:'ARTIST_PAGES_UNAVAILABLE',
+          error:error instanceof AccountError?error.message:'Artist pages are temporarily unavailable.'
+        });
+      }
+      return;
+    }
 
     if (request.method === "OPTIONS") {
       response.writeHead(204, {
@@ -1812,6 +1917,8 @@ function createServer() {
         ok: true,
         runtime: "index-audio-node",
         eventRules: [
+          ...ACCOUNT_EVENTS,
+          ...COIN_EVENTS,
           "jvm.time.updated",
           "subscriber.created",
           "basic.permissions.updated",
@@ -1848,7 +1955,7 @@ function createServer() {
     }
 
     if (request.method === "GET" && url.pathname === "/api/state") {
-      sendJson(response, 200, await readState());
+      sendJson(response, 410, {code:"SHARED_STATE_RETIRED",error:"Use your signed-in account profile. Shared demo state is not a member account."});
       return;
     }
 
@@ -1892,6 +1999,9 @@ function createServer() {
     }
 
     if (request.method === "POST" && url.pathname === "/api/artist/robbie-rolla/login") {
+      const member = await accountService.authenticate(sessionToken(request));
+      if (!member) { sendJson(response,401,{error:"Sign in to your ARC account first."}); return; }
+      if (!member.account.permissions.manageArtistPage) { sendJson(response,403,{error:"An active paid artist membership is required."}); return; }
       const body = await readJson(request);
       const artistName = cleanText(body.artistName).toLowerCase();
       const accessCode = cleanText(body.accessCode);
@@ -1912,6 +2022,7 @@ function createServer() {
         id: randomUUID(),
         token: randomUUID(),
         artistSlug: "robbie-rolla",
+        accountId: member.account.id,
         artistName: "Robbie Rolla",
         createdAt: now,
         expiresAt: addDays(now, 1)
@@ -1934,9 +2045,12 @@ function createServer() {
     }
 
     if (request.method === "POST" && url.pathname === "/api/artist/robbie-rolla/uploads/audio") {
+      const member = await accountService.authenticate(sessionToken(request));
+      if (!member) { sendJson(response,401,{error:"Sign in to your ARC account first."}); return; }
+      if (!member.account.permissions.manageArtistPage) { sendJson(response,403,{error:"An active paid artist membership is required."}); return; }
       const currentState = await readState();
       const token = artistSessionToken(request);
-      if (!validArtistSession(currentState, token)) {
+      if (!validArtistSession(currentState, token, member.account.id)) {
         sendJson(response, 401, { error: "Artist sign in is required for uploads." });
         return;
       }
@@ -2007,6 +2121,12 @@ function createServer() {
       const currentState = await readState();
       const payment = billingPayload(await readJson(request));
       const paymentId = randomUUID();
+      const artistReturn = split ? new URL('/artist-page.html',split.memberOrigin) : null;
+
+      if (payment.plan === "platform-bitcoin" || /bitcoin|coin-credit|coin-access/.test(payment.marketPurpose)) {
+        sendJson(response,409,{code:"COIN_LEDGER_PENDING",error:"ARC currency transactions are not enabled. No coin purchase has been created."});
+        return;
+      }
 
       if (!payment.billingConsent) {
         sendJson(response, 400, { error: "Billing consent is required before creating a PayPal order." });
@@ -2030,8 +2150,7 @@ function createServer() {
         sendJson(response, 200, {
           configured: false,
           requiredEnv: ["PAYPAL_CLIENT_ID", "PAYPAL_CLIENT_SECRET", "PAYPAL_WEBHOOK_ID"],
-          event,
-          state
+          paymentId
         });
         return;
       }
@@ -2055,8 +2174,8 @@ function createServer() {
             brand_name: "The ARHC",
             landing_page: "BILLING",
             user_action: "PAY_NOW",
-            return_url: PAYPAL_RETURN_URL,
-            cancel_url: PAYPAL_CANCEL_URL
+            return_url: artistReturn ? `${artistReturn.href}#support` : PAYPAL_RETURN_URL,
+            cancel_url: artistReturn ? `${artistReturn.href}#music` : PAYPAL_CANCEL_URL
           }
         })
       });
@@ -2074,7 +2193,7 @@ function createServer() {
       const state = applyRuntimeEvent(currentState, event);
       await writeState(state);
       await appendEvent(event);
-      sendJson(response, 200, { configured: true, order, approvalUrl: getApprovalUrl(order), event, state });
+      sendJson(response, 200, { configured: true, approvalUrl: getApprovalUrl(order), paymentId });
       return;
     }
 
@@ -2124,7 +2243,7 @@ function createServer() {
       const state = applyRuntimeEvent(currentState, event);
       await writeState(state);
       await appendEvent(event);
-      sendJson(response, 200, { verified: true, capture, event, state });
+      sendJson(response, 200, { verified: true, paypalOrderId, captureId: captureUnit.id });
       return;
     }
 
@@ -2167,6 +2286,8 @@ function createServer() {
 
       if (signatureVerified && webhookEvent.event_type === "PAYMENT.CAPTURE.COMPLETED") {
         const paypalOrderId = cleanText(webhookEvent.resource?.supplementary_data?.related_ids?.order_id);
+        await accountService.applyMembershipCapture(paypalOrderId,webhookEvent.resource);
+        await coinService.applyCapture(paypalOrderId,webhookEvent.resource);
         const payment = state.billing.payments.find((record) => record.paypalOrderId === paypalOrderId);
         if (payment) {
           const verifiedEvent = {
@@ -2190,70 +2311,16 @@ function createServer() {
       }
 
       await writeState(state);
-      sendJson(response, 200, { received: true, signatureVerified, state });
+      sendJson(response, 200, { received: true, signatureVerified });
       return;
     }
 
     if (request.method === "POST" && url.pathname === "/api/events") {
-      const body = await readJson(request);
-      const currentState = await readState();
-      const event = {
-        id: randomUUID(),
-        type: cleanText(body.type),
-        payload: body.payload || {},
-        createdAt: platformNowIso(currentState)
-      };
-
-      if (event.type === "runtime.reset") {
-        const state = initialState();
-        await writeState(state);
-        await appendEvent(event);
-        sendJson(response, 200, { event, state });
-        return;
-      }
-
-      const allowed = new Set([
-        "jvm.time.updated",
-        "subscriber.created",
-        "basic.permissions.updated",
-        "basic.subscription.exchange.requested",
-        "fan.profile.created",
-        "fan.tip.recorded",
-        "fan.artist.access.trade.requested",
-        "cloud.space.purchased",
-        "content.submitted",
-        "content.lifecycle.pinned",
-        "content.lifecycle.refreshed",
-        "tracking.requested",
-        "promotion.profile.created",
-        "promotion.gig.created",
-        "promotion.match.run",
-        "distribution.release.submitted",
-        "distribution.review.run",
-        "bitcoin.tree.created",
-        "bitcoin.projection.run",
-        "partner.created",
-        "partner.artist.registered",
-        "partner.deal.created",
-        "partner.market.snapshot",
-        "payment.capture.requested",
-        "payment.paypal.order.created",
-        "payment.paypal.capture.verified",
-        "payment.paypal.webhook.received",
-        "wallet.verification.updated",
-        "public.analytics.recorded"
-      ]);
-
-      if (!allowed.has(event.type)) {
-        sendJson(response, 400, { error: `Unknown runtime event: ${event.type}` });
-        return;
-      }
-
-      const state = applyRuntimeEvent(currentState, event);
-      await writeState(state);
-      await appendEvent(event);
-      sendJson(response, 200, { event, state });
+      // Account identity, membership, and payment-verification events may only
+      // be issued by authenticated account routes / verified payment handlers.
+      sendJson(response,410,{code:"SHARED_EVENTS_RETIRED",error:"Shared demo events are retired. Use authenticated account routes."});
       return;
+
     }
 
     await serveStatic(request, response);
@@ -2274,14 +2341,43 @@ function startServer() {
   server.listen(PORT, HOST, () => {
     console.log(`Index Audio runtime listening at http://${HOST}:${PORT}`);
   });
+  let cleaning = false;
+  const cleanup = async () => {
+    if (cleaning) return;
+    cleaning = true;
+    try {
+      const result = await accounts.purgeExpiredFreeAccounts();
+      if (result.deleted) console.log(JSON.stringify(result));
+    }
+    catch(error) { console.error("Account cleanup unavailable:",error.code || error.name); }
+    finally { cleaning = false; }
+  };
+  cleanup();
+  const timer = setInterval(cleanup,60000);
+  timer.unref();
+  let sweeping=false;
+  const sweep=async()=>{
+    if (sweeping) return;
+    sweeping=true;
+    try {await live.cleanup();}
+    catch (error) {console.error('Live camera cleanup unavailable:',error.code || error.name);}
+    finally {sweeping=false;}
+  };
+  const liveTimer=setInterval(sweep,30000);
+  liveTimer.unref();
+  server.on("close",()=>{clearInterval(timer);clearInterval(liveTimer);});
+  return server;
 }
 
-startServer();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) startServer();
 
 export {
   applyRuntimeEvent,
   buildPromotionMatches,
   calculateJvmSettlement,
   createServer,
-  initialState
+  initialState,
+  databasePool,
+  accounts,
+  coins
 };
