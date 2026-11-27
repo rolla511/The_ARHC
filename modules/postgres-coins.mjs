@@ -3,11 +3,12 @@ import { AccountError } from "./account-security.mjs";
 import { quoteGiftContribution } from "./coin-rules.mjs";
 import {
   COIN_TRACKING_SCHEMA, recordDisbursement, recordTrade, recordGiftSpend,
-  recordReservation, recordSettlement, locateCoin
+  recordReservation, recordSettlement, locateCoin, recordEventPayment
 } from "./postgres-coin-tracking.mjs";
 import { reconcileCoinStorage } from "./postgres-coin-reconciliation.mjs";
+import { ARTIST_EVENT_SCHEMA, ARTIST_EVENT_TYPES, createArtistEventMarket } from "./postgres-artist-event-market.mjs";
 
-export const COIN_EVENTS = ["coin.purchase.created","coin.purchase.verified","coin.artist.offer.created","coin.artist.trade.completed","coin.artist.benefit.fulfilled","coin.gift.goal.created","coin.gift.contribution.created","coin.gift.funded","coin.gift.purchased","coin.gift.fulfilled","coin.redemption.requested","coin.redemption.completed","coin.redemption.rejected"];
+export const COIN_EVENTS = ["coin.purchase.created","coin.purchase.verified","coin.artist.offer.created","coin.artist.trade.completed","coin.artist.benefit.fulfilled","coin.gift.goal.created","coin.gift.contribution.created","coin.gift.funded","coin.gift.purchased","coin.gift.fulfilled","coin.redemption.requested","coin.redemption.completed","coin.redemption.rejected",...ARTIST_EVENT_TYPES];
 export const COIN_SCHEMA = `
 CREATE TABLE IF NOT EXISTS arhc_coin_operators (
   account_id UUID PRIMARY KEY REFERENCES arhc_accounts(id) ON DELETE CASCADE,
@@ -106,7 +107,7 @@ export function createPostgresCoins({ getPool }) {
     if(!db)throw new AccountError(503,"COIN_DATABASE_UNAVAILABLE","The coin service is temporarily unavailable.");
     if(!ready)ready=(async()=>{
       const client=await db.connect();
-      try{await client.query("BEGIN");await client.query("SELECT pg_advisory_xact_lock(608413903)");await client.query(COIN_SCHEMA);await client.query(COIN_TRACKING_SCHEMA);await client.query("COMMIT");}
+      try{await client.query("BEGIN");await client.query("SELECT pg_advisory_xact_lock(608413903)");await client.query(COIN_SCHEMA);await client.query(COIN_TRACKING_SCHEMA);await client.query(ARTIST_EVENT_SCHEMA);await client.query("COMMIT");}
       catch(error){await client.query("ROLLBACK");throw error;}finally{client.release();}
     })().catch(error=>{ready=null;throw error;});
     await ready;return db;
@@ -160,6 +161,34 @@ export function createPostgresCoins({ getPool }) {
     const used=[];let remaining=quantity;
     for(const row of rows){if(!remaining)break;const count=Math.min(remaining,Number(row.quantity));await reduce(client,row,count);used.push({...row,quantity:count});remaining-=count;}
     return used;
+  }
+  async function moveGiftCoins(client,buyer,seller,quantity,reference) {
+    const {rows}=await client.query(`SELECT *,LEAST(FLOOR(quantity),
+        FLOOR(remaining_credit_minor/NULLIF(unit_value_minor,0)))::bigint AS transferable
+      FROM arhc_coin_holdings WHERE account_id=$1 AND bucket='gift_rewards' AND remaining_credit_minor>=unit_value_minor
+      AND unit_value_minor>0 ORDER BY created_at,id FOR UPDATE`,[buyer]);
+    if (rows.reduce((total,lot)=>total+Number(lot.transferable),0)<quantity) {
+      throw new AccountError(409,'INSUFFICIENT_EVENT_CREDIT','You need more whole Bird & Bee gift coins for this purchase.');
+    }
+    let remaining=quantity;
+    let paidMinor=0;
+    for (const lot of rows) {
+      if (!remaining) break;
+      const count=Math.min(remaining,Number(lot.transferable));
+      if (!count) continue;
+      const value=count*lot.unit_value_minor;
+      const holdingId=await credit(client,seller,'bird_bee','gift_rewards',count,lot.unit_value_minor,lot.issuer_artist_id,lot.serialized);
+      await recordEventPayment(client,lot,holdingId,seller,reference,count);
+      if (value===Number(lot.remaining_credit_minor)) {
+        await client.query('DELETE FROM arhc_coin_holdings WHERE id=$1',[lot.id]);
+      } else {
+        await client.query(`UPDATE arhc_coin_holdings SET quantity=quantity-$2::numeric,
+          remaining_credit_minor=remaining_credit_minor-$3::bigint WHERE id=$1`,[lot.id,count,value]);
+      }
+      remaining-=count;
+      paidMinor+=value;
+    }
+    return paidMinor;
   }
   async function treasury(client,coin,quantity,serializedQuantity) {
     await client.query(`UPDATE arhc_coin_treasury SET quantity=quantity+$2::numeric,
@@ -343,7 +372,7 @@ export function createPostgresCoins({ getPool }) {
         const id=randomUUID();
         const used=await debitGiftValue(client,accountId,body.amountMinor,id,artistId);
         const result={id,goalId:goal.id,artistId,rewardName:goal.reward_name,valueMinor:body.amountMinor,birdQuantity:used,fundedMinor:quote.fundedMinor,targetMinor:quote.targetMinor,status:quote.fullyFunded?'funded':'funding'};
-        await client.query("INSERT INTO arhc_coin_gift_contributions(id,goal_id,fan_id,value_minor,bird_quantity) VALUES($1,$2,$3,$4,$5)",[result.id,goal.id,accountId,body.amountMinor,used]);
+        await client.query("INSERT INTO arhc_coin_gift_contributions(id,goal_id,fan_id,value_minor,bird_quantity,created_at) VALUES($1,$2,$3,$4,$5,clock_timestamp())",[result.id,goal.id,accountId,body.amountMinor,used]);
         await client.query("UPDATE arhc_coin_gift_goals SET funded_minor=$2,status=$3 WHERE id=$1",[goal.id,quote.fundedMinor,result.status]);
         if(quote.fullyFunded){
           const quantities=await client.query("SELECT SUM(bird_quantity)::text AS quantity FROM arhc_coin_gift_contributions WHERE goal_id=$1",[goal.id]);
@@ -435,6 +464,13 @@ export function createPostgresCoins({ getPool }) {
       throw error;
     }
   }
-  async function reconcile() { return reconcileCoinStorage(await pool()); }
-  return {initialize:pool,wallet,market,createPurchase,capturePurchase,applyCapture,offer,trade,buyGift,createGiftGoal,requestRedemption,settleRedemption,fulfillGift,fulfillBenefit,canOperate,locate,reconcile};
+  const artistEvents=createArtistEventMarket({pool,tx,locks,once,audit,moveGiftCoins});
+  async function reconcile() {
+    const db=await pool();
+    const [platform,events]=await Promise.all([reconcileCoinStorage(db),artistEvents.reconcile()]);
+    const issueCount=BigInt(platform.issueCount)+BigInt(events.issueCount);
+    return {...platform,registeredEventSerials:events.registeredEventSerials,balanced:issueCount===0n,
+      issueCount:String(issueCount),issues:[...platform.issues,...events.issues].slice(0,100)};
+  }
+  return {initialize:pool,wallet,market,createPurchase,capturePurchase,applyCapture,offer,trade,buyGift,createGiftGoal,requestRedemption,settleRedemption,fulfillGift,fulfillBenefit,canOperate,locate,reconcile,artistEvents};
 }

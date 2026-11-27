@@ -12,6 +12,8 @@ import { getSplitDeployment, isMemberRoute } from "./modules/split-deployment.mj
 import { createLiveMedia } from "./modules/live-media.mjs";
 import { createArtistLive } from "./modules/postgres-artist-live.mjs";
 import { createArtistPages } from "./modules/postgres-artist-pages.mjs";
+import { createGuideHelp } from "./modules/arhc-guide.mjs";
+import { createPostgresGuide } from "./modules/postgres-arhc-guide.mjs";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 
@@ -41,7 +43,7 @@ const PAYPAL_ENV = process.env.PAYPAL_ENV || "live";
 const PAYPAL_BASE_URL = PAYPAL_ENV === "live" ? "https://api-m.paypal.com" : "https://api-m.sandbox.paypal.com";
 const PAYPAL_CLIENT_ID = process.env.PAYPAL_CLIENT_ID || "";
 const PAYPAL_CLIENT_SECRET = process.env.PAYPAL_CLIENT_SECRET || process.env.PAYAPAL_SECRET_ID || process.env.PAYPAL_SECRET_ID || "";
-const PAYPAL_WEBHOOK_ID = process.env.PAYPAL_WEBHOOK_ID || "";
+const PAYPAL_WEBHOOK_ID = process.env.PAYPAL_WEBHOOK_ID || process.env.PAYPAL_WEBHOOKS_ID || "";
 const ARTIST_PAGE_URL = process.env.ARHC_ARTIST_PAGE_URL || "https://aw-roadside.onrender.com/artist_page/index.html";
 const PAYPAL_RETURN_URL = process.env.PAYPAL_RETURN_URL || `${ARTIST_PAGE_URL}#support`;
 const PAYPAL_CANCEL_URL = process.env.PAYPAL_CANCEL_URL || `${ARTIST_PAGE_URL}#music`;
@@ -54,6 +56,10 @@ const accounts = createPostgresAccounts({ getPool: databasePool });
 const coins = createPostgresCoins({ getPool: () => accounts.initialize() });
 const live = createArtistLive({ getPool: () => accounts.initialize(), media: createLiveMedia() });
 const artistPages = createArtistPages({ getPool: () => accounts.initialize() });
+const guide = createPostgresGuide({
+  getPool: () => artistPages.initialize(),
+  help: createGuideHelp({ apiKey:process.env.OPENAI_API_KEY, model:process.env.ARHC_ASSISTANT_MODEL })
+});
 
 const membershipProvider = {
   async createOrder({ amount, currency, period, account, purpose="membership", description }) {
@@ -1751,6 +1757,8 @@ async function serveStatic(request, response) {
   const publicFiles = new Set(["/index.html","/entry.js","/account.css","/fan.html","/fan-account.js","/coin-account.js","/account-terms.html",
     "/coin-operations.html","/coin-operations.js","/coin-operations.css","/coin-wallet.css",
     "/join.html","/site.css","/artists.html","/artist-profile.html","/public-artists.js","/artist-setup.html","/artist-setup.js",
+    "/arhc-guide.html","/arhc-guide.js","/arhc-guide.css","/artist-feedback.js",
+    "/event-market.html","/event-market.js","/event-market.css",
     "/artist-live.html","/artist-live.js","/artist-live.css","/artist-live-layout.mjs","/vendor/livekit-client.mjs",
     "/arhc-app.js","/arhc-styles.css","/artist-page.html","/artist-page.js","/artist-page.css","/home.html","/style.css","/app.js"]);
   const segments = pathname.split("/");
@@ -1801,7 +1809,7 @@ async function serveStatic(request, response) {
       "Content-Type": contentType,
       ...(process.env.ARHC_MEMBER_ORIGIN ? {} : {"Access-Control-Allow-Origin": process.env.ARHC_PUBLIC_ORIGIN || "*"}),
       "Accept-Ranges": "bytes",
-      ...(pathname === '/coin-operations.html' ? {
+      ...(['/coin-operations.html','/event-market.html'].includes(pathname) ? {
         'Cache-Control':'no-store',
         'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
         'Referrer-Policy':'same-origin',
@@ -1857,8 +1865,9 @@ async function serveStatic(request, response) {
 const STAFF_FILES = new Set(['/coin-operations.html','/coin-operations.js','/coin-operations.css','/account.css']);
 
 function createServer({ accountService = accounts, provider = membershipProvider, coinService = coins, liveService = live,
-  artistPageService = artistPages, split = getSplitDeployment() } = {}) {
-  const accountRoutes = createAccountRoutes({ accounts:accountService, membershipProvider:provider, coins:coinService, live:liveService, artistPages:artistPageService, split });
+  artistPageService = artistPages, guideService = guide, split = getSplitDeployment() } = {}) {
+  const accountRoutes = createAccountRoutes({ accounts:accountService, membershipProvider:provider, coins:coinService,
+    live:liveService, artistPages:artistPageService, guide:guideService, split });
   return http.createServer(async (request, response) => {
   try {
     const url = new URL(request.url, `http://${request.headers.host}`);

@@ -6,7 +6,7 @@
   "scripts": {
     "start": "ARHC_DEPLOYMENT_MODE=split node arhc-server.mjs",
     "check": "node scripts/arhc-health-check.mjs",
-    "check:syntax": "node --check arhc-server.mjs && node --check modules/account-routes.mjs && node --check modules/account-security.mjs && node --check modules/coin-rules.mjs && node --check modules/live-media.mjs && node --check modules/postgres-accounts.mjs && node --check modules/postgres-artist-live.mjs && node --check modules/postgres-artist-pages.mjs && node --check modules/postgres-coin-reconciliation.mjs && node --check modules/postgres-coin-tracking.mjs && node --check modules/postgres-coins.mjs && node --check modules/split-deployment.mjs",
+    "check:syntax": "node --check arhc-server.mjs && node --check modules/account-routes.mjs && node --check modules/account-security.mjs && node --check modules/coin-rules.mjs && node --check modules/live-media.mjs && node --check modules/postgres-accounts.mjs && node --check modules/postgres-artist-live.mjs && node --check modules/postgres-artist-pages.mjs && node --check modules/postgres-coin-reconciliation.mjs && node --check modules/postgres-coin-tracking.mjs && node --check modules/postgres-coins.mjs && node --check modules/split-deployment.mjs && node --check modules/arhc-guide.mjs && node --check modules/postgres-arhc-guide.mjs && node --check modules/postgres-artist-event-market.mjs && node --check coin-operations.js",
     "test": "node --test tests/*.test.mjs",
     "accounts": "node scripts/manage-accounts.mjs",
     "coins": "node scripts/manage-coins.mjs"
@@ -14,5 +14,8 @@
   "dependencies": {
     "livekit-server-sdk": "2.20.1",
     "pg": "^8.13.1"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

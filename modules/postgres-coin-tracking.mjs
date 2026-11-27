@@ -217,6 +217,15 @@ export async function recordTrade(client, lot, holdingId, holderId, reference, c
   assertCount(moved.rowCount, lot.quantity);
 }
 
+export async function recordEventPayment(client, lot, holdingId, holderId, reference, quantity) {
+  if (!lot.serialized) return;
+  const moved = await client.query(`UPDATE arhc_coin_serials SET holding_id=$2,holder_id=$3,
+    acquired_at=clock_timestamp(),last_kind='event_payment',transaction_reference=$4,group_code=NULL,beneficiary_id=NULL
+    WHERE serial IN (SELECT serial FROM arhc_coin_serials WHERE holding_id=$1 AND available_quantity=1
+      AND credit_minor=$6 ORDER BY serial LIMIT $5)`,[lot.id,holdingId,holderId,reference,quantity,lot.unit_value_minor]);
+  assertCount(moved.rowCount,quantity);
+}
+
 export async function recordGiftSpend(client, lot, spent, reference, beneficiaryId) {
   // Serial order spends one coin at a time, so the first coin is the only
   // possible partial balance in this lot before the contribution.

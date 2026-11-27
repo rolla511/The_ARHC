@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS arhc_artist_pages (
 );
 CREATE INDEX IF NOT EXISTS arhc_artist_pages_published_idx ON arhc_artist_pages(published_at DESC,artist_id) WHERE published IS NOT NULL;
 `;
-const publicFilter=`p.published IS NOT NULL AND a.role='artist' AND a.status='good_standing'
+export const publicArtistFilter=`p.published IS NOT NULL AND a.role='artist' AND a.status='good_standing'
   AND a.membership_tier='paid' AND a.paid_until>clock_timestamp()`;
 
 function activeArtistRequired() {
@@ -103,17 +103,17 @@ export function createArtistPages({getPool}) {
   async function directory() {
     const {rows}=await (await pool()).query(`SELECT a.username,a.display_name AS "displayName",
       p.published->>'headline' AS headline,p.published->'genres' AS genres
-      FROM arhc_artist_pages p JOIN arhc_accounts a ON a.id=p.artist_id WHERE ${publicFilter}
+      FROM arhc_artist_pages p JOIN arhc_accounts a ON a.id=p.artist_id WHERE ${publicArtistFilter}
       ORDER BY p.published_at DESC,p.artist_id LIMIT 24`);
     return rows;
   }
 
   async function page(username) {
     const {rows:[result]}=await (await pool()).query(`SELECT a.username,a.display_name AS "displayName",p.published AS content
-      FROM arhc_artist_pages p JOIN arhc_accounts a ON a.id=p.artist_id WHERE a.username=$1 AND ${publicFilter}`, [normalizeUsername(username)]);
+      FROM arhc_artist_pages p JOIN arhc_accounts a ON a.id=p.artist_id WHERE a.username=$1 AND ${publicArtistFilter}`, [normalizeUsername(username)]);
     if (!result) throw new AccountError(404,'ARTIST_PAGE_NOT_FOUND','This artist page has not been published.');
     return result;
   }
 
-  return {editor,save,directory,page};
+  return {editor,save,directory,page,initialize:pool};
 }

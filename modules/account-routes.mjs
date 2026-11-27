@@ -32,7 +32,7 @@ async function readBody(request) {
   } catch { throw new AccountError(400,"INVALID_JSON","Enter valid account details."); }
 }
 
-export function createAccountRoutes({ accounts, membershipProvider, coins, live, artistPages, split }) {
+export function createAccountRoutes({ accounts, membershipProvider, coins, live, artistPages, guide, split }) {
   return async function handleAccountRequest(request, response, url) {
     if (!url.pathname.startsWith("/api/auth/") && !url.pathname.startsWith("/api/account")) return false;
     const scope = split && isOperatorRoute(url.pathname) ? 'operator' : 'member';
@@ -97,11 +97,30 @@ export function createAccountRoutes({ accounts, membershipProvider, coins, live,
         if (!await coins.canOperate(session.account.id)) throw new AccountError(403,'COIN_OPERATOR_REQUIRED','Coin operations access is required.');
         if (route === 'GET /api/account/coins/operator') send(200,{access:true,...(scope==='operator'?{mode:'operator'}:{})},session);
         else if (route === 'GET /api/account/coins/operator/location') {
-          const coin=await coins.locate(url.searchParams.get('serial'));
-          send(200,{coin,checkedAt:new Date().toISOString()},session);
+          const serial=url.searchParams.get('serial');
+          const checkedAt=new Date().toISOString();
+          if (/^E/i.test(serial || '')) {
+            const eventCoin=await coins.artistEvents.locate(serial.slice(1));
+            send(200,{eventCoin,checkedAt},session);
+          } else {
+            send(200,{coin:await coins.locate(serial),checkedAt},session);
+          }
         } else if (route === 'GET /api/account/coins/operator/reconcile') {
           send(200,await coins.reconcile(),session);
         } else send(404,{code:'NOT_FOUND',error:'Coin operations route not found.'});
+      } else if (route === 'GET /api/account/guide') {
+        send(200,await guide.dashboard(session.account),session);
+      } else if (route === 'POST /api/account/guide/ask') {
+        send(200,await guide.ask(session.account,await readBody(request)),session);
+      } else if (route === 'POST /api/account/guide/plan') {
+        send(200,await guide.savePlan(session.account,await readBody(request)),session);
+      } else if (route === 'POST /api/account/guide/task') {
+        send(200,await guide.setTask(session.account,await readBody(request)),session);
+      } else if (route === 'GET /api/account/guide/feedback') {
+        send(200,await guide.feedback(session.account,url.searchParams.get('artist')),session);
+      } else if (route === 'POST /api/account/guide/feedback') {
+        const body=await readBody(request);
+        send(200,await guide.feedback(session.account,body.artist,body),session);
       } else if (route==='GET /api/account/artist-page') {
         send(200,await artistPages.editor(session.account),session);
       } else if (route==='POST /api/account/artist-page') {
@@ -136,6 +155,20 @@ export function createAccountRoutes({ accounts, membershipProvider, coins, live,
         const account = await accounts.captureCheckout(session.account.id,String(orderId || ""),membershipProvider);
         const refreshed = await accounts.authenticate(sessionToken(request,scope,split),scope);
         send(200,{account,event:"membership.payment.verified"},refreshed || session);
+      } else if (url.pathname === '/api/account/coins/events' || url.pathname.startsWith('/api/account/coins/events/')) {
+        const {account}=session;
+        if (!account.permissions.coinTrade) throw new AccountError(403,'ACTIVE_MEMBERSHIP_REQUIRED','The event market requires an active paid membership.');
+        if (route==='GET /api/account/coins/events') {
+          send(200,await coins.artistEvents.market(account),session);
+        } else {
+          const operation={
+            'POST /api/account/coins/events/create':'create','POST /api/account/coins/events/rule':'setRule',
+            'POST /api/account/coins/events/split':'split','POST /api/account/coins/events/buy':'buy',
+            'POST /api/account/coins/events/list':'list','POST /api/account/coins/events/unlist':'unlist','POST /api/account/coins/events/claim':'claim'
+          }[route];
+          if (!operation) throw new AccountError(404,'NOT_FOUND','Event coin route not found.');
+          send(201,await coins.artistEvents[operation](account.id,await readBody(request)),session);
+        }
       } else if (route === "POST /api/account/coins/quote") {
         if (!session.account.permissions.coinTrade) throw new AccountError(403,"ACTIVE_MEMBERSHIP_REQUIRED","Coin participation requires an active paid membership.");
         const body = await readBody(request);
