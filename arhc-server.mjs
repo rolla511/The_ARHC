@@ -5,10 +5,10 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createPostgresAccounts } from "./modules/postgres-accounts.mjs";
-import { createAccountRoutes, isOperatorRoute, sessionToken } from "./modules/account-routes.mjs";
+import { createAccountRoutes, memberToken } from "./modules/account-routes.mjs";
 import { ACCOUNT_EVENTS, AccountError } from "./modules/account-security.mjs";
 import { createPostgresCoins, COIN_EVENTS } from "./modules/postgres-coins.mjs";
-import { getSplitDeployment, isMemberRoute } from "./modules/split-deployment.mjs";
+import { isMemberRoute, parseHttpsOrigin } from "./modules/api-contract.mjs";
 import { createLiveMedia } from "./modules/live-media.mjs";
 import { createArtistLive } from "./modules/postgres-artist-live.mjs";
 import { createArtistPages } from "./modules/postgres-artist-pages.mjs";
@@ -64,10 +64,14 @@ const guide = createPostgresGuide({
 const membershipProvider = {
   async createOrder({ amount, currency, period, account, purpose="membership", description }) {
     if (!paypalConfigured()) throw new AccountError(503,"CHECKOUT_UNAVAILABLE","Membership checkout is temporarily unavailable. Your account has not been charged.");
-    const origin = getSplitDeployment()?.memberOrigin || process.env.ARHC_APP_ORIGIN || process.env.ARHC_PUBLIC_ORIGIN;
-    if (!origin) throw new AccountError(503,"CHECKOUT_ORIGIN_REQUIRED","Membership checkout is being configured.");
-    const returnUrl = new URL("/fan.html",origin);
-    if (purpose === "coins") returnUrl.searchParams.set("purchase","coins");
+    let origin;
+    try {
+      origin = parseHttpsOrigin(process.env.RENDER_EXTERNAL_URL || process.env.ARHC_BACKEND_ORIGIN ||
+        process.env.ARHC_APP_ORIGIN || process.env.ARHC_PUBLIC_ORIGIN,'ARHC_BACKEND_ORIGIN');
+    } catch {
+      throw new AccountError(503,"CHECKOUT_ORIGIN_REQUIRED","Membership checkout is being configured.");
+    }
+    const returnUrl = new URL("/payment-return.html",origin);
     const cancelUrl = new URL(returnUrl);
     cancelUrl.searchParams.set("checkout","cancelled");
     const order = await paypalFetch("/v2/checkout/orders",{
@@ -82,6 +86,9 @@ const membershipProvider = {
     if (!paypalConfigured()) throw new AccountError(503,"CHECKOUT_UNAVAILABLE","Membership checkout is temporarily unavailable.");
     // Reading first makes a repeated browser return safe after a verified capture.
     let order = await paypalFetch(`/v2/checkout/orders/${encodeURIComponent(orderId)}`);
+    if (!["APPROVED","COMPLETED"].includes(order.status)) {
+      throw new AccountError(409,"CHECKOUT_PENDING","Approve the payment in PayPal before verifying it here.");
+    }
     if (order.status !== "COMPLETED") order = await paypalFetch(`/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`,{method:"POST"});
     return order.purchase_units?.[0]?.payments?.captures?.[0] || {};
   }
@@ -1741,11 +1748,6 @@ function sendJson(response, statusCode, body) {
   response.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
-    ...(process.env.ARHC_MEMBER_ORIGIN ? {} : {
-      "Access-Control-Allow-Origin": process.env.ARHC_PUBLIC_ORIGIN || "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Authorization, Content-Type, PayPal-Auth-Algo, PayPal-Cert-Url, PayPal-Transmission-Id, PayPal-Transmission-Sig, PayPal-Transmission-Time"
-    })
   });
   response.end(`${JSON.stringify(body, null, 2)}\n`);
 }
@@ -1759,6 +1761,7 @@ async function serveStatic(request, response) {
     "/join.html","/site.css","/artists.html","/artist-profile.html","/public-artists.js","/artist-setup.html","/artist-setup.js",
     "/arhc-guide.html","/arhc-guide.js","/arhc-guide.css","/artist-feedback.js",
     "/event-market.html","/event-market.js","/event-market.css",
+    "/member-api.js","/arhc-api-config.js","/payment-return.html",
     "/artist-live.html","/artist-live.js","/artist-live.css","/artist-live-layout.mjs","/vendor/livekit-client.mjs",
     "/arhc-app.js","/arhc-styles.css","/artist-page.html","/artist-page.js","/artist-page.css","/home.html","/style.css","/app.js"]);
   const segments = pathname.split("/");
@@ -1807,7 +1810,7 @@ async function serveStatic(request, response) {
     const contentType = contentTypes[extension] || "application/octet-stream";
     const staticHeaders = {
       "Content-Type": contentType,
-      ...(process.env.ARHC_MEMBER_ORIGIN ? {} : {"Access-Control-Allow-Origin": process.env.ARHC_PUBLIC_ORIGIN || "*"}),
+      "Access-Control-Allow-Origin": "*",
       "Accept-Ranges": "bytes",
       ...(['/coin-operations.html','/event-market.html'].includes(pathname) ? {
         'Cache-Control':'no-store',
@@ -1862,26 +1865,23 @@ async function serveStatic(request, response) {
   }
 }
 
-const STAFF_FILES = new Set(['/coin-operations.html','/coin-operations.js','/coin-operations.css','/account.css']);
-
 function createServer({ accountService = accounts, provider = membershipProvider, coinService = coins, liveService = live,
-  artistPageService = artistPages, guideService = guide, split = getSplitDeployment() } = {}) {
+  artistPageService = artistPages, guideService = guide } = {}) {
   const accountRoutes = createAccountRoutes({ accounts:accountService, membershipProvider:provider, coins:coinService,
-    live:liveService, artistPages:artistPageService, guide:guideService, split });
+    live:liveService, artistPages:artistPageService, guide:guideService });
   return http.createServer(async (request, response) => {
   try {
     const url = new URL(request.url, `http://${request.headers.host}`);
-    if (split) {
-      const { method, headers } = request;
-      const staff = split.isOperatorHost(request) && (isOperatorRoute(url.pathname) || (method === 'GET' && STAFF_FILES.has(url.pathname)));
-      const member = isMemberRoute(method,url.pathname) && split.isGateway(request) &&
-        headers['sec-fetch-site'] !== 'cross-site' && (!headers.origin || headers.origin === split.memberOrigin) &&
-        (method !== 'POST' || headers.origin === split.memberOrigin);
-      const health = method === 'GET' && url.pathname === '/api/health';
-      const webhook = method === 'POST' && url.pathname === '/api/webhooks/paypal';
-      if (!staff && !member && !health && !webhook) {
-        response.writeHead(404, { 'Content-Type':'application/json; charset=utf-8', 'Cache-Control':'no-store' });
-        response.end(JSON.stringify({error:'Not found.'}));
+    const member=isMemberRoute(request.method==='OPTIONS'?request.headers['access-control-request-method']:request.method,url.pathname);
+    if (member) {
+      response.setHeader('Access-Control-Allow-Origin','*');
+      if (request.method==='OPTIONS') {
+        response.writeHead(204,{
+          'Access-Control-Allow-Methods':'GET, POST',
+          'Access-Control-Allow-Headers':'Authorization, Content-Type',
+          'Access-Control-Max-Age':'600'
+        });
+        response.end();
         return;
       }
     }
@@ -1999,7 +1999,7 @@ function createServer({ accountService = accounts, provider = membershipProvider
     }
 
     if (request.method === "POST" && url.pathname === "/api/artist/robbie-rolla/login") {
-      const member = await accountService.authenticate(sessionToken(request));
+      const member = await accountService.authenticate(memberToken(request),'direct');
       if (!member) { sendJson(response,401,{error:"Sign in to your ARC account first."}); return; }
       if (!member.account.permissions.manageArtistPage) { sendJson(response,403,{error:"An active paid artist membership is required."}); return; }
       const body = await readJson(request);
@@ -2045,7 +2045,7 @@ function createServer({ accountService = accounts, provider = membershipProvider
     }
 
     if (request.method === "POST" && url.pathname === "/api/artist/robbie-rolla/uploads/audio") {
-      const member = await accountService.authenticate(sessionToken(request));
+      const member = await accountService.authenticate(memberToken(request),'direct');
       if (!member) { sendJson(response,401,{error:"Sign in to your ARC account first."}); return; }
       if (!member.account.permissions.manageArtistPage) { sendJson(response,403,{error:"An active paid artist membership is required."}); return; }
       const currentState = await readState();
@@ -2121,7 +2121,6 @@ function createServer({ accountService = accounts, provider = membershipProvider
       const currentState = await readState();
       const payment = billingPayload(await readJson(request));
       const paymentId = randomUUID();
-      const artistReturn = split ? new URL('/artist-page.html',split.memberOrigin) : null;
 
       if (payment.plan === "platform-bitcoin" || /bitcoin|coin-credit|coin-access/.test(payment.marketPurpose)) {
         sendJson(response,409,{code:"COIN_LEDGER_PENDING",error:"ARC currency transactions are not enabled. No coin purchase has been created."});
@@ -2174,8 +2173,8 @@ function createServer({ accountService = accounts, provider = membershipProvider
             brand_name: "The ARHC",
             landing_page: "BILLING",
             user_action: "PAY_NOW",
-            return_url: artistReturn ? `${artistReturn.href}#support` : PAYPAL_RETURN_URL,
-            cancel_url: artistReturn ? `${artistReturn.href}#music` : PAYPAL_CANCEL_URL
+            return_url: PAYPAL_RETURN_URL,
+            cancel_url: PAYPAL_CANCEL_URL
           }
         })
       });

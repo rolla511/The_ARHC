@@ -1,5 +1,5 @@
 import { randomUUID, randomBytes } from "node:crypto";
-import { AccountError, accountView, hashPassword, verifyPassword, normalizeUsername, tokenHash, membershipEnd } from "./account-security.mjs";
+import { AccountError, accountView, hashPassword, verifyPassword, normalizeUsername, tokenHash, accountSessionHash, membershipEnd } from "./account-security.mjs";
 
 const DAY = 86400000;
 
@@ -44,8 +44,6 @@ CREATE TABLE IF NOT EXISTS arhc_auth_limits (
 
 export function createPostgresAccounts({ getPool, clock = () => new Date() }) {
   let ready;
-  // Keep existing member sessions valid. Operator sessions use a separate hash namespace.
-  const sessionHash = (token, scope) => tokenHash(scope === 'operator' ? `operator:${token}` : token);
   async function pool() {
     const db = await getPool();
     if (!db) throw new AccountError(503, "ACCOUNT_DATABASE_UNAVAILABLE", "Account service is temporarily unavailable. Please try again.");
@@ -92,10 +90,10 @@ export function createPostgresAccounts({ getPool, clock = () => new Date() }) {
     const now = clock();
     const token = randomBytes(32).toString("hex");
     const expiry = new Date(Math.min(now.getTime() + 30 * DAY, row.membership_tier === "free" ? new Date(row.free_expires_at).getTime() : Infinity));
-    await client.query("INSERT INTO arhc_account_sessions (token_hash,account_id,expires_at) VALUES ($1,$2,$3)", [sessionHash(token,scope), row.id, expiry]);
+    await client.query("INSERT INTO arhc_account_sessions (token_hash,account_id,expires_at) VALUES ($1,$2,$3)", [accountSessionHash(token,scope), row.id, expiry]);
     return { account: accountView(row, now), token, expiresAt: expiry };
   }
-  async function signup(body) {
+  async function signup(body, scope) {
     const username = normalizeUsername(body.username);
     const email = String(body.email || "").trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) throw new AccountError(400, "INVALID_EMAIL", "Enter a valid email address.", "email");
@@ -115,7 +113,7 @@ export function createPostgresAccounts({ getPool, clock = () => new Date() }) {
           [randomUUID(), username, email, passwordHash, String(body.displayName || username).trim().slice(0,80) || username, body.role, body.tier, body.tier === "paid" ? body.period : null, createdAt, new Date(createdAt.getTime()+7*DAY), "2026-11-18"]);
         await event(client, rows[0].id, "account.created", { role: body.role, requestedTier: body.tier });
         // Selecting a paid plan never grants membership before verified payment.
-        return session(client, rows[0]);
+        return session(client, rows[0], scope);
       });
     } catch (error) {
       if (error.code === "23505") throw new AccountError(409, "USERNAME_TAKEN", "That username already exists. Please choose a different username.", "username");
@@ -148,17 +146,17 @@ export function createPostgresAccounts({ getPool, clock = () => new Date() }) {
     await purgeExpiredFreeAccounts();
     const db = await pool();
     const { rows } = await db.query(`SELECT a.* FROM arhc_accounts a JOIN arhc_account_sessions s ON s.account_id=a.id
-      WHERE s.token_hash=$1 AND s.expires_at > $2`, [sessionHash(token,scope), clock()]);
+      WHERE s.token_hash=$1 AND s.expires_at > $2`, [accountSessionHash(token,scope), clock()]);
     const row = rows[0];
     if (!row || row.status !== "good_standing") return null;
     // A paid profile survives membership lapses; member features remain gated.
     const expiry = new Date(Math.min(clock().getTime()+30*DAY, row.membership_tier === "free" ? new Date(row.free_expires_at).getTime() : Infinity));
-    await db.query("UPDATE arhc_account_sessions SET expires_at=$2 WHERE token_hash=$1", [sessionHash(token,scope), expiry]);
+    await db.query("UPDATE arhc_account_sessions SET expires_at=$2 WHERE token_hash=$1", [accountSessionHash(token,scope), expiry]);
     return { account: accountView(row, clock()), token, expiresAt: expiry };
   }
   async function signout(token, scope) {
     await transaction(async client => {
-      const { rows } = await client.query("DELETE FROM arhc_account_sessions WHERE token_hash=$1 RETURNING account_id", [sessionHash(token,scope)]);
+      const { rows } = await client.query("DELETE FROM arhc_account_sessions WHERE token_hash=$1 RETURNING account_id", [accountSessionHash(token,scope)]);
       if (rows[0]) await event(client, rows[0].account_id, "account.signed_out");
     });
   }

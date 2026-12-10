@@ -1,19 +1,22 @@
 import { AccountError } from "./account-security.mjs";
 import { COIN_POLICY, quoteArtistTrade } from "./coin-rules.mjs";
 
-const cookieName = (scope,split) => `${split?'__Host-':''}${scope === 'operator' ? 'arhc_operator_session' : 'arhc_session'}`;
+const operatorCookieName = '__Host-arhc_operator_session';
 const operatorRoot = '/api/account/coins/operator';
 export const isOperatorRoute = path => path === operatorRoot || path.startsWith(`${operatorRoot}/`);
 
-export function sessionToken(request, scope, split) {
-  const key = `${cookieName(scope,split)}=`;
+export function memberToken(request) {
+  return /^Bearer ([a-f0-9]{64})$/i.exec(request.headers.authorization ?? '')?.[1] ?? '';
+}
+
+export function sessionToken(request) {
+  const key = `${operatorCookieName}=`;
   const cookie = (request.headers.cookie || "").split(";").map(part => part.trim()).find(part => part.startsWith(key));
   return cookie ? cookie.slice(key.length) : "";
 }
 
-function cookie(request, result, scope, split) {
-  const secure = split || request.socket.encrypted || request.headers["x-forwarded-proto"] === "https" || process.env.NODE_ENV === "production";
-  return `${cookieName(scope,split)}=${result?.token || ""}; Path=/; HttpOnly; SameSite=${scope==='operator'?'Strict':'Lax'}; Max-Age=${result ? Math.max(0, Math.floor((new Date(result.expiresAt)-Date.now())/1000)) : 0}${secure ? "; Secure" : ""}`;
+function cookie(result) {
+  return `${operatorCookieName}=${result?.token || ""}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${result ? Math.max(0, Math.floor((new Date(result.expiresAt)-Date.now())/1000)) : 0}; Secure`;
 }
 
 async function readBody(request) {
@@ -32,23 +35,26 @@ async function readBody(request) {
   } catch { throw new AccountError(400,"INVALID_JSON","Enter valid account details."); }
 }
 
-export function createAccountRoutes({ accounts, membershipProvider, coins, live, artistPages, guide, split }) {
+export function createAccountRoutes({ accounts, membershipProvider, coins, live, artistPages, guide }) {
   return async function handleAccountRequest(request, response, url) {
     if (!url.pathname.startsWith("/api/auth/") && !url.pathname.startsWith("/api/account")) return false;
-    const scope = split && isOperatorRoute(url.pathname) ? 'operator' : 'member';
+    const scope = isOperatorRoute(url.pathname) ? 'operator' : 'direct';
+    const bearer = scope === 'direct';
+    const token = bearer ? memberToken(request) :
+      sessionToken(request);
     const send = (status, body, session) => {
       response.writeHead(status, {
         "Content-Type":"application/json; charset=utf-8", "Cache-Control":"no-store",
-        "X-Content-Type-Options":"nosniff", ...(session !== undefined ? {"Set-Cookie":cookie(request,session,scope,split)} : {})
+        "X-Content-Type-Options":"nosniff",
+        ...(!bearer && session !== undefined ? {"Set-Cookie":cookie(session)} : {})
       });
       response.end(JSON.stringify(body));
     };
     try {
-      if (request.method === "POST") {
+      if (!bearer && request.method === "POST") {
         const origin = request.headers.origin;
         let acceptedOrigin = true;
-        if (split) acceptedOrigin = origin === (scope === 'operator' ? split.operatorOrigin : split.memberOrigin);
-        else if (origin) {
+        if (origin) {
           try { acceptedOrigin = new URL(origin).host === request.headers.host; }
           catch { acceptedOrigin = false; }
         }
@@ -66,7 +72,7 @@ export function createAccountRoutes({ accounts, membershipProvider, coins, live,
         return true;
       }
       if (scope === 'operator' && route === `POST ${operatorRoot}/signout`) {
-        await accounts.signout(sessionToken(request,scope,split),scope);
+        await accounts.signout(token,scope);
         send(200,{signedOut:true},null);
         return true;
       }
@@ -75,16 +81,19 @@ export function createAccountRoutes({ accounts, membershipProvider, coins, live,
         const ip = String(request.headers["x-forwarded-for"] || request.socket.remoteAddress || "unknown").split(",")[0].trim();
         await accounts.throttle(`${route}:${ip}`);
         const body = await readBody(request);
-        const result = route.endsWith("signup") ? await accounts.signup(body) : await accounts.signin(body);
-        send(route.endsWith("signup") ? 201 : 200,{ account:result.account, event:route.endsWith("signup") ? "account.created" : "account.signed_in" },result);
+        const result = route.endsWith("signup") ? await accounts.signup(body,scope) : await accounts.signin(body,scope);
+        send(route.endsWith("signup") ? 201 : 200,{
+          account:result.account, event:route.endsWith("signup") ? "account.created" : "account.signed_in",
+          ...(bearer ? {sessionToken:result.token} : {})
+        },result);
         return true;
       }
       if (route === "POST /api/auth/signout") {
-        await accounts.signout(sessionToken(request,scope,split),scope);
+        if (token) await accounts.signout(token,scope);
         send(200,{event:"account.signed_out"},null);
         return true;
       }
-      const session = await accounts.authenticate(sessionToken(request,scope,split),scope);
+      const session = await accounts.authenticate(token,scope);
       if (!session) {
         send(401,scope === 'operator' ? {code:'OPERATOR_SIGN_IN_REQUIRED',error:'Sign in to coin operations.'} :
           {code:'SIGN_IN_REQUIRED',error:'Sign in to continue. Free accounts expire seven days after signup.'},null);
@@ -130,12 +139,12 @@ export function createAccountRoutes({ accounts, membershipProvider, coins, live,
         let result;
         if (route==='GET /api/account/live/status') {
           const username=url.searchParams.get('artist');
-          result=username===null?await live.studioStatus(account,token):await live.viewerStatus(account,username);
+          result=username===null?await live.studioStatus(account,token,scope):await live.viewerStatus(account,username);
         } else if (request.method==='POST') {
           const body=await readBody(request);
-          if (route==='POST /api/account/live/camera') result=await live.connectCamera(account,token);
-          else if (route==='POST /api/account/live/heartbeat') result=await live.renewCamera(account,token,body.broadcastId);
-          else if (route==='POST /api/account/live/release') result=await live.releaseCamera(account,token,body.broadcastId);
+          if (route==='POST /api/account/live/camera') result=await live.connectCamera(account,token,scope);
+          else if (route==='POST /api/account/live/heartbeat') result=await live.renewCamera(account,token,body.broadcastId,scope);
+          else if (route==='POST /api/account/live/release') result=await live.releaseCamera(account,token,body.broadcastId,scope);
           else if (route==='POST /api/account/live/layout') result=await live.saveLayout(account,body);
           else if (route==='POST /api/account/live/end') result=await live.endBroadcast(account,body.broadcastId);
           else if (route==='POST /api/account/live/join') result=await live.join(account,body);
@@ -153,7 +162,7 @@ export function createAccountRoutes({ accounts, membershipProvider, coins, live,
       } else if (route === "POST /api/account/membership/capture") {
         const { orderId } = await readBody(request);
         const account = await accounts.captureCheckout(session.account.id,String(orderId || ""),membershipProvider);
-        const refreshed = await accounts.authenticate(sessionToken(request,scope,split),scope);
+        const refreshed = await accounts.authenticate(token,scope);
         send(200,{account,event:"membership.payment.verified"},refreshed || session);
       } else if (url.pathname === '/api/account/coins/events' || url.pathname.startsWith('/api/account/coins/events/')) {
         const {account}=session;

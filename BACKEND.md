@@ -1,9 +1,13 @@
 # The ARHC backend branch
 
-This branch runs the Node API, PostgreSQL accounts, membership and coins, artist publishing, artist live rooms, ARHC Guide, and the artist event trading market. It keeps the new member pages and graphics out of the backend release. `npm start` enables split deployment and requires private `ARHC_MEMBER_ORIGIN` and `ARHC_MEMBER_GATEWAY_KEY` settings.
+The frontend calls the Node backend at its public API URL. The backend starts with `node arhc-server.mjs`; separate frontend hosting requires no deployment-mode flag, forwarding server, or shared gateway key. Any stale deployment-mode environment setting is ignored.
 
-Use the existing Render database and PayPal environment. Set `ARHC_LIVEKIT_URL`, `ARHC_LIVEKIT_API_KEY`, and `ARHC_LIVEKIT_API_SECRET` privately when the streaming service is ready. Build and host the new member package separately. The backend holds the payment and media credentials. The member package uses only its gateway credential and session-scoped API calls.
+Member requests go from the frontend to the backend API using an individual sign-in session. The static frontend must use the updated `member-api.js` helper; it stores the user's returned session token and sends it as a Bearer credential. Account ownership, membership checks, and separate operator authorization remain enforced by the backend. Public HTML/media files already in this branch remain available, and private configuration, server source, and database files are not served.
 
-The event market issues E-prefixed serials, settles with existing whole Bird & Bee gift coins, and records custody, split provenance, and both wallet payments. Only the approved later-event split coins may be resold. The staff coin locator accepts event serials as well as platform coin serials.
+Only the backend connects to PostgreSQL using the existing private `INTERNAL_DATABASE_URL` / `DATABASE_URL` configuration. This update changes neither database schema nor credentials and introduces no external database consumer.
 
-Run the database suites with `ARHC_TEST_DATABASE_URL` pointing to an isolated PostgreSQL test database.
+Keep the existing Render database, PayPal, and optional LiveKit/Guide settings. The Render blueprint and example configuration specify PayPal sandbox; the live environment and a completed sandbox checkout still need verification. No payment is created by deployment tests. LiveKit credentials are required only for streaming, not ordinary startup.
+
+Payment approval returns to the backend's `/payment-return.html`. The member completes payment verification from the original authenticated ARHC tab. This page is included in the backend release.
+
+Validate with `npm run check:syntax` and `npm test`. Database suites use only an isolated `ARHC_TEST_DATABASE_URL`; never point test runs at production PostgreSQL. The backend deployment regression uses mocked account/payment dependencies and does not access the database or create payments.

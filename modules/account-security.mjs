@@ -45,6 +45,11 @@ export function tokenHash(token) {
   return createHash("sha256").update(String(token)).digest("hex");
 }
 
+export function accountSessionHash(token, scope) {
+  // Retain legacy member hashes while keeping bearer and operator sessions separate.
+  return tokenHash(scope === "direct" || scope === "operator" ? `${scope}:${token}` : token);
+}
+
 export function accountView(row, now = new Date()) {
   const paid = row.membership_tier === "paid";
   const standing = row.status === "good_standing";

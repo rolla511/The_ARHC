@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { AccountError, normalizeUsername, tokenHash } from './account-security.mjs';
+import { AccountError, normalizeUsername, accountSessionHash } from './account-security.mjs';
 
 const CAMERA_LEASE_MS=150000;
 const schema=`
@@ -105,20 +105,20 @@ export function createArtistLive({ getPool, media, clock=()=>new Date() }) {
     }
   }
 
-  async function studioStatus(account,token) {
+  async function studioStatus(account,token,scope) {
     requireArtist(account);
     const db=await dbPool();
     const room=await lookupRoom(db,account.id);
     const slots=room?.active?await liveSlots(db,account.id):[];
-    const {rows:[device]}=await db.query('SELECT slot FROM arhc_artist_camera_slots WHERE artist_id=$1 AND session_hash=$2 AND lease_until>$3',[account.id,tokenHash(token),clock()]);
+    const {rows:[device]}=await db.query('SELECT slot FROM arhc_artist_camera_slots WHERE artist_id=$1 AND session_hash=$2 AND lease_until>$3',[account.id,accountSessionHash(token,scope),clock()]);
     return {...studio(room,slots,clock),mySlot:room?.active?(device?.slot ?? null):null};
   }
 
-  async function connectCamera(account,token) {
+  async function connectCamera(account,token,scope) {
     requireArtist(account);
     return transaction(async client=>{
       if (!await lockArtist(client,account.id)) throw artistRequired();
-      const sessionHash=tokenHash(token);
+      const sessionHash=accountSessionHash(token,scope);
       const {rowCount}=await client.query('SELECT 1 FROM arhc_account_sessions WHERE token_hash=$1 AND account_id=$2 AND expires_at>$3',[sessionHash,account.id,clock()]);
       if (!rowCount) throw new AccountError(401,'SIGN_IN_REQUIRED','Sign in again to connect a camera.');
       let room=await lookupRoom(client,account.id);
@@ -139,7 +139,7 @@ export function createArtistLive({ getPool, media, clock=()=>new Date() }) {
     });
   }
 
-  async function renewCamera(account,token,broadcastId) {
+  async function renewCamera(account,token,broadcastId,scope) {
     requireArtist(account);
     return transaction(async client=>{
       if (!await lockArtist(client,account.id)) throw artistRequired();
@@ -149,19 +149,19 @@ export function createArtistLive({ getPool, media, clock=()=>new Date() }) {
       const {rows:[device]}=await client.query(`UPDATE arhc_artist_camera_slots c SET lease_until=$4
         WHERE c.artist_id=$1 AND c.session_hash=$2 AND c.lease_until>$3
         AND EXISTS(SELECT 1 FROM arhc_account_sessions s WHERE s.token_hash=c.session_hash AND s.account_id=c.artist_id AND s.expires_at>$3)
-        RETURNING slot`,[account.id,tokenHash(token),now,new Date(now.getTime()+CAMERA_LEASE_MS)]);
+        RETURNING slot`,[account.id,accountSessionHash(token,scope),now,new Date(now.getTime()+CAMERA_LEASE_MS)]);
       if (!device) throw cameraExpired();
       return {...studio(room,await liveSlots(client,account.id),clock),mySlot:device.slot};
     });
   }
 
-  async function releaseCamera(account,token,broadcastId) {
+  async function releaseCamera(account,token,broadcastId,scope) {
     requireArtist(account);
     return transaction(async client=>{
       if (!await lockArtist(client,account.id)) throw artistRequired();
       const room=await lookupRoom(client,account.id);
       if (!room?.active || room.broadcast_id!==broadcastId) return {released:false};
-      const {rows:[device]}=await client.query('SELECT slot FROM arhc_artist_camera_slots WHERE artist_id=$1 AND session_hash=$2',[account.id,tokenHash(token)]);
+      const {rows:[device]}=await client.query('SELECT slot FROM arhc_artist_camera_slots WHERE artist_id=$1 AND session_hash=$2',[account.id,accountSessionHash(token,scope)]);
       if (!device) return {released:false};
       await media.removeCamera(roomName(room),device.slot);
       await client.query('DELETE FROM arhc_artist_camera_slots WHERE artist_id=$1 AND slot=$2',[account.id,device.slot]);
